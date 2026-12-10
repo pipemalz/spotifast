@@ -26,13 +26,13 @@ finish-args:
   - --device=dri
   # Sound: PulseAudio, which PipeWire also answers.
   - --socket=pulseaudio
+  # Soloist's private audio route, for its equalizer and visualizers.
+  - --filesystem=xdg-run/pipewire-0
   # Spotify's API, the streaming session, the sign-in's local redirect, and
   # mDNS for receivers on the network.
   - --share=network
   # The tray item, media keys and Now Playing over MPRIS, and the name the
   # single instance is found by.
-  # Platform storage for this application's Spotify grants.
-  - --talk-name=org.freedesktop.secrets
   - --talk-name=org.kde.StatusNotifierWatcher
   - --own-name=org.mpris.MediaPlayer2.spotifast
   # Older Flatpak versions leave XDG_STATE_HOME unset. Keep the fallback

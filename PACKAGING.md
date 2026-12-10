@@ -6,7 +6,7 @@ DEB/RPM/AppImage contents, dependencies, the macOS disk image and Windows
 Installer packages, recipe templates and downstream repositories.
 Application assets and native recipes stay in `packaging/`.
 
-Public AUR, Homebrew, DEB/RPM and release download names use Spotifast, and
+Public AUR, Homebrew, DEB/RPM/Arch and release download names use Spotifast, and
 Linux packages install `spotifast` as the only executable.
 
 Linux builds provide `spotifast.desktop` and `spotifast.svg`, matching the
@@ -30,7 +30,7 @@ Linux desktop assets beside its binaries and packages the signed macOS
 desktop hooks.
 
 ```sh
-gem install native-packages --version 0.10.0
+gem install native-packages --version 0.16.1
 native-packages validate
 native-packages doctor --target linux-amd64 --target linux-arm64
 native-packages build --release v1.2.3 --target linux-amd64 --target linux-arm64
@@ -57,18 +57,26 @@ Configured recipes are attached as an archive. Package checksums are separate
 from the original binary checksums. PR validation never publishes.
 
 The Linux release runners are pinned to Ubuntu 24.04 (glibc 2.39). The native
-packages target Ubuntu 24.04 / Debian 13 and newer, and Fedora 41 and newer.
-Runtime-loaded GUI libraries must be declared explicitly in the YAML; ELF
-inspection only discovers linked dependencies. The ALSA library mapping also
-uses the Debian/Ubuntu `libasound2t64` name for this baseline.
+packages declare that floor (`libc6 (>= 2.39)`, `glibc >= 2.39`), so they
+install on Ubuntu 24.04 / Debian 13 and newer, Fedora 40 and newer, openSUSE
+Tumbleweed and Leap 16, and Arch, and Debian 12, Ubuntu 22.04 and Leap 15
+refuse them with a dependency error. Runtime-loaded GUI libraries must be
+declared explicitly in the YAML; ELF inspection only discovers linked
+dependencies. The ALSA library mapping also uses the Debian/Ubuntu
+`libasound2t64` name for this baseline. The RPM requires libraries by name
+(`libasound.so.2()(64bit)`), not Fedora's package names, so one RPM installs on
+Fedora and openSUSE. The Arch package lists its Arch dependencies itself and
+conflicts with the AUR's `spotifast-bin` and `spotifast-git`.
 
 Packaging CI builds both architectures using a pinned published release
-(`v0.11.2`) for pushes and PRs, or the requested version for manual and release
+(`v0.17.3`) for pushes and PRs, or the requested version for manual and release
 runs. It then installs and removes each package in clean Ubuntu 24.04, Debian
-13, Fedora 41 and current Fedora containers on native amd64 and arm64 runners.
+13, Fedora 41, current Fedora, openSUSE Tumbleweed and Leap 16 containers on
+native amd64 and arm64 runners, and in Arch on amd64.
 Each case verifies that a settings fixture survives installation and removal,
-runs `spotifast --version`, loads the GUI libraries with `dlopen`, and
-verifies the desktop entry and icon. They cover installation and library
+runs `spotifast --version`, checks that `ldd` finds every linked library,
+loads the GUI libraries with `dlopen`, and verifies the desktop entry and
+icon. They cover installation and library
 resolution, not a running desktop or Spotify playback. On release runs these
 checks follow artifact attachment; a failure marks the workflow as failed.
 The generated Homebrew cask is also installed, launched with `--version`,
@@ -81,7 +89,24 @@ compiler available:
 ```sh
 bash packaging/test-install.sh ubuntu:24.04 dist/packages/1.2.3
 bash packaging/test-install.sh fedora:latest dist/packages/1.2.3
+bash packaging/test-install.sh opensuse/tumbleweed dist/packages/1.2.3
+bash packaging/test-install.sh archlinux:latest dist/packages/1.2.3
 ```
+
+## Signed repositories at pkgs.plenty.is
+
+Stable releases also publish the DEB, RPM and Arch packages into Plenty's
+signed apt, dnf and pacman repositories at <https://pkgs.plenty.is>, shared
+with Plenty's other apps under the name `plenty` (`apt`, `dnf` and `pacman` in
+`native-packages.yaml`). The shared workflow does it right after attaching the
+release assets, on a publishing run of a stable version while the repository
+variable `PUBLISH_HOSTED` is `true`. It needs the secrets
+`NATIVE_PACKAGES_GPG_KEY` and `NATIVE_PACKAGES_GPG_PASSPHRASE` (the
+repositories' key, fingerprint `B0B95BF2B3E883399AD408210F7B5D50F63E25E8`) and
+`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (the R2 bucket `pkgs`). Each
+repository keeps the newest 5 versions. Prereleases never go there. To publish
+an existing release, run the Packaging workflow with its version and
+`publish` on.
 
 Review or publish an existing build with the same installed CLI:
 
@@ -103,7 +128,7 @@ Homebrew automation needs `PUBLISH_HOMEBREW=true` and
 The macOS and Windows targets and the Flatpak build step remain responsible
 for their native artifacts. Additional nFPM formats require suitable platform
 inputs and dependencies; adding a format does not port the application.
-See the [shared CLI documentation](https://github.com/crmne/native-packages/tree/v0.10.0)
+See the [shared CLI documentation](https://github.com/crmne/native-packages/tree/v0.16.1)
 for commands and supported formats.
 
 The manual **Flatpak from release** workflow can rebuild a missing Flatpak from
@@ -123,6 +148,47 @@ To upgrade the tool, change `tool.version` in `native-packages.yaml`, the matchi
 immutable workflow reference, and the gem installation pins in the release and
 CI workflows together.
 Applications need no packaging Gemfile, lockfile or Ruby wrapper.
+
+## Fedora COPR
+
+[`paolino/spotifast`](https://copr.fedorainfracloud.org/coprs/paolino/spotifast/)
+gives Fedora users `dnf install spotifast` and updates through dnf. COPR
+builds from source in each chroot (Fedora's own Rust, 1.98 or newer), offline,
+so the release RPM's glibc 2.39 floor does not apply. The spec is
+[`packaging/rpm/spotifast.spec.in`](packaging/rpm/spotifast.spec.in);
+`packaging/rpm/build-srpm.sh VERSION DIR` downloads the release's source
+archive, checks it against `checksums.txt`, vendors every crate `Cargo.lock`
+names (`cargo vendor`, git dependencies included), renders the spec and makes
+`DIR/spotifast-VERSION-1.src.rpm`. Windows-only crates (`windows*`,
+`winapi-*-windows-gnu`) keep only their `Cargo.toml` and an empty library,
+which still resolves `Cargo.lock` and saves about 40 MB of the source RPM. It needs `cargo`, `rpm-build`, `xz` and
+`curl`. To test the build as COPR runs it, offline:
+
+```sh
+docker run --rm -v "$PWD:/src:ro" -v "$OUT:/w" fedora:latest bash -c \
+  'dnf install -y cargo rpm-build xz curl && /src/packaging/rpm/build-srpm.sh v1.2.3 /w'
+# then, in a Fedora container with `dnf builddep` done and --network none:
+rpmbuild --rebuild spotifast-1.2.3-1.src.rpm
+```
+
+The Packaging workflow's `copr` job makes the source RPM on release and
+manual runs. With the repository variable `PUBLISH_COPR=true` and the secret
+`COPR_CONFIG` (the `~/.config/copr` file from
+<https://copr.fedorainfracloud.org/api/>, whose token expires after 180 days),
+a publishing run submits it and waits for each chroot. Create the project once,
+with the chroots hyprmoncfg uses:
+
+```sh
+copr-cli create spotifast \
+  --chroot fedora-44-x86_64 --chroot fedora-44-aarch64 \
+  --chroot fedora-45-x86_64 --chroot fedora-45-aarch64 \
+  --chroot fedora-rawhide-x86_64 --chroot fedora-rawhide-aarch64
+```
+
+Fedora's AI contribution policy asks that AI-assisted changes to Fedora
+packaging carry an `Assisted-by:` trailer naming the tool and model, with a
+person responsible for them: commits that change the spec or this build
+carry one.
 
 ## Automatic macOS notarization
 
@@ -144,7 +210,7 @@ secrets, which the job exposes as environment variables:
 A complete set enables notarization automatically. An incomplete set fails;
 no values retain local builds without Developer ID signing. Application inputs
 and the user's normal keychains remain unchanged. See the shared
-[Apple setup and phase contract](https://github.com/crmne/native-packages/blob/v0.10.0/docs/apple-notarization.md).
+[Apple setup and phase contract](https://github.com/crmne/native-packages/blob/v0.16.1/docs/apple-notarization.md).
 
 After preparing `dist/macos-input` on a Mac, test packaging without publishing:
 
@@ -156,23 +222,67 @@ native-packages build \
 Secret configuration applies to future builds. Existing published DMGs retain
 their original signatures; this setup does not replace release assets.
 
+## Windows signing
+
+Tag releases sign `spotifast.exe` and the MSI with Azure Artifact Signing, as
+**PlentyLabs UG (haftungsbeschränkt) & Co. KG**, through native-packages:
+`windows.signing` in `native-packages.yaml` turns it on,
+`native-packages sign-windows` signs `spotifast.exe` before the zip and the MSI
+pack it, and `native-packages build` signs the MSI before recording its
+checksum. Each
+signature is SHA-256 Authenticode with Microsoft's RFC 3161 timestamp,
+checked to be `Valid` and PlentyLabs' before the Windows job uploads the
+release's Windows downloads (see native-packages'
+[Windows code signing](https://github.com/crmne/native-packages/blob/v0.16.1/docs/_guides/windows-signing.md)).
+The account, `plentylabs` in West Europe, is shared by Carmine's Windows apps
+and managed in `crmne/terraform` (`azure/signing.tf`, its README's "Code
+signing").
+
+Azure Artifact Signing doesn't run on Arm runners, so the arm64 binary is
+built, checked and started on `windows-11-arm` as before, then handed to the
+release workflow's `windows` job on x64, which signs and packages both
+architectures and replaces the binary's artifact with the packages.
+
+No secret is involved. The `windows` jobs run in this repository's
+`windows-signing` environment, which deploys only from `v*` tags, and sign in
+through GitHub's OIDC token as the Entra app `GitHub spotifast Windows signing`.
+That app trusts only `repo:crmne@106617/spotifast@1348483831:environment:windows-signing` (GitHub's immutable subject, with the owner's and repository's ids) and holds
+the "Artifact Signing Certificate Profile Signer" role on the account. The
+environment's variables, none of them secret, are `AZURE_CLIENT_ID`,
+`AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_SIGNING_ENDPOINT`,
+`AZURE_SIGNING_ACCOUNT` and `AZURE_SIGNING_PROFILE`.
+
+`AZURE_SIGNING_PROFILE` names the Public Trust certificate profile
+`plentylabs`, created once PlentyLabs' identity validation completed
+(2026-10-26), so every tag release signs. Without the environment's signing
+variables releases build unsigned; with only some of them, the Windows build
+fails rather than ship unsigned.
+
+A signature doesn't silence SmartScreen at once: reputation builds as people
+download releases signed by the same publisher, so keep signing every release
+with this identity.
+
 ## Windows Installer package
 
-Each Windows release job builds the Inno Setup program
-(`packaging/windows/spotifast.iss`) and the Windows Installer package from the
-same binary. The package comes from `packaging/windows/spotifast.wxs` (WiX
+The release workflow's `windows` job, on x64 for both architectures, signs the
+binary each Windows build job checked and builds the Windows Installer package
+from it; releases up to 0.14.2 also shipped an Inno Setup program
+(`-setup.exe`, `packaging/windows/spotifast.iss`). The package comes from `packaging/windows/spotifast.wxs` (WiX
 Toolset 5): native-packages selects `windows-amd64` or `windows-arm64` with
 `--defer-recipes` and runs `packaging/windows/build-msi.py`. That script
 compiles the package's custom actions (`running-copy.c`,
-`update-leftovers.c`) with the job's MSVC tools, refuses an executable whose
+`update-leftovers.c`) with the job's MSVC tools (cross-compiled for arm64), refuses an executable whose
 version resource does not carry the release version, and runs WiX with
 `-pdbtype none`, so the package is the only output.
 
-Windows installs move to the package over two releases. The next release
-ships both `-setup.exe` and `.msi`: earlier versions only know the setup
-program and update through it, and that release's updater prefers the package.
-Later releases can drop the setup program, `spotifast.iss` and
-`test-uninstall.py`.
+Windows installs moved to the package while 0.13.0 to 0.14.2 shipped both
+`-setup.exe` and `.msi`: those versions' updater prefers the package. Releases
+after 0.14.2 ship only the package. 0.12.x and earlier look only for a
+`-setup.exe`, so they no longer find updates; their users run the `.msi` once
+(the download page says so), and it takes over their install.
+`spotifast.iss` stays so `test-msi.py` can make a setup program install to
+take over; `test-uninstall.py` and CI's Inno syntax check can go when nobody
+needs them.
 
 The updater (fastframe-update) runs `msiexec /i PACKAGE /qn /norestart /l*v LOG
 INSTALLFOLDER="<the app's folder>"` and accepts exit codes 0 and 3010. The package:

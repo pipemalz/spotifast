@@ -381,18 +381,27 @@ const PLAY_COUNT_PAGE: usize = 50;
 /// No album runs longer; a page that never ends stops here.
 const MAX_PLAY_COUNT_ROWS: usize = 1000;
 
-/// Spotify's play count for each song of an album, or of an artist's
-/// popular songs, by track URI. Only the Pathfinder queries Spotify's own
-/// apps make carry them: the Web API has none. A song Spotify gives no
-/// count is left out, and the caller shows nothing for it.
-pub async fn play_counts(
+/// Supplementary album or artist data returned by Spotify's Pathfinder queries.
+#[derive(Debug, Default)]
+pub struct PageMetadata {
+    /// Songs' play counts by track URI, and an artist's monthly listeners
+    /// under the artist's own URI.
+    pub play_counts: HashMap<String, u64>,
+    pub upcoming: Option<crate::prerelease::UpcomingRelease>,
+}
+
+/// Read song play counts and, for artists, monthly listeners and the
+/// upcoming release. None of them is available through the Web API. Songs
+/// without counts are left out.
+pub async fn page_metadata(
     session: &Session,
     web: &crate::api::ApiClient,
     uri: &str,
-) -> anyhow::Result<HashMap<String, u64>> {
+) -> anyhow::Result<PageMetadata> {
     let login = session.login5().auth_token().await?;
     let client_token = session.spclient().client_token().await?;
     let mut counts = HashMap::new();
+    let mut upcoming = None;
     match crate::util::uri_kind(uri) {
         Some("album") => {
             let mut offset = 0;
@@ -426,7 +435,7 @@ pub async fn play_counts(
         Some("artist") => {
             let query = serde_json::json!({
                 "operationName": "queryArtistOverview",
-                "variables": {"uri": uri, "locale": "", "includePrerelease": false},
+                "variables": {"uri": uri, "locale": "", "includePrerelease": true},
                 "extensions": {
                     "persistedQuery": {"version": 1, "sha256Hash": ARTIST_OVERVIEW_HASH}
                 }
@@ -434,14 +443,39 @@ pub async fn play_counts(
             let body = web
                 .partner_request(&login.access_token, &client_token, &query)
                 .await?;
+            anyhow::ensure!(
+                body.get("errors").is_none_or(
+                    |errors| errors.is_null() || errors.as_array().is_some_and(Vec::is_empty)
+                ),
+                "Spotify could not return this artist overview"
+            );
+            upcoming = upcoming_release(
+                body.pointer("/data/artistUnion")
+                    .ok_or_else(|| anyhow::anyhow!("missing artist overview"))?,
+            );
             let top = body
                 .pointer("/data/artistUnion/discography/topTracks")
                 .ok_or_else(|| anyhow::anyhow!("Spotify answered without the popular songs"))?;
             play_counts_from(top, &mut counts);
+            if let Some(listeners) = monthly_listeners(&body) {
+                counts.insert(uri.to_string(), listeners);
+            }
         }
         _ => anyhow::bail!("Spotify counts plays only for album and artist songs"),
     }
-    Ok(counts)
+    Ok(PageMetadata {
+        play_counts: counts,
+        upcoming,
+    })
+}
+
+/// An artist's upcoming release. One this app cannot read is logged and left
+/// out: the play counts in the same answer still stand.
+fn upcoming_release(artist: &serde_json::Value) -> Option<crate::prerelease::UpcomingRelease> {
+    crate::prerelease::UpcomingRelease::from_artist(artist).unwrap_or_else(|error| {
+        log::warn!("leaving out an unreadable upcoming release: {error}");
+        None
+    })
 }
 
 /// Adds the counts of a Pathfinder list of `{track: {uri, playcount}}`
@@ -458,10 +492,7 @@ fn play_counts_from(list: &serde_json::Value, counts: &mut HashMap<String, u64>)
             continue;
         };
         let uri = track.get("uri").and_then(|uri| uri.as_str());
-        let count = track.get("playcount").and_then(|count| match count {
-            serde_json::Value::String(text) => text.parse::<u64>().ok(),
-            other => other.as_u64(),
-        });
+        let count = track.get("playcount").and_then(pathfinder_count);
         if let (Some(uri), Some(count)) = (uri, count)
             && uri.starts_with("spotify:track:")
         {
@@ -469,6 +500,20 @@ fn play_counts_from(list: &serde_json::Value, counts: &mut HashMap<String, u64>)
         }
     }
     rows.len()
+}
+
+/// An artist's monthly listeners in its `queryArtistOverview` answer.
+fn monthly_listeners(body: &serde_json::Value) -> Option<u64> {
+    body.pointer("/data/artistUnion/stats/monthlyListeners")
+        .and_then(pathfinder_count)
+}
+
+/// A Pathfinder count, a string of digits or a number.
+fn pathfinder_count(count: &serde_json::Value) -> Option<u64> {
+    match count {
+        serde_json::Value::String(text) => text.parse::<u64>().ok(),
+        other => other.as_u64(),
+    }
 }
 
 /// Whether this account has already pre-saved the album resolved from the countdown page.
@@ -1596,7 +1641,7 @@ fn local_track(id: &SpotifyUri, uri: String) -> Option<PlayableItem> {
     else {
         return None;
     };
-    Some(PlayableItem::Track(Track {
+    let mut track = Track {
         uri,
         name: track_title.clone(),
         duration_ms: u32::try_from(duration.as_millis()).unwrap_or(u32::MAX),
@@ -1613,7 +1658,43 @@ fn local_track(id: &SpotifyUri, uri: String) -> Option<PlayableItem> {
         }),
         is_local: true,
         ..Default::default()
-    }))
+    };
+    normalize_local_track_labels(&mut track);
+    Some(PlayableItem::Track(track))
+}
+
+/// Repair URI-derived labels, including old cached ones. Compare with the raw
+/// component first so custom names and already-decoded labels stay unchanged.
+pub(crate) fn normalize_local_track_labels(track: &mut Track) {
+    if !track.uri.starts_with("spotify:local:") {
+        return;
+    }
+    let Ok(SpotifyUri::Local {
+        artist,
+        album_title,
+        track_title,
+        ..
+    }) = SpotifyUri::from_uri(&track.uri)
+    else {
+        return;
+    };
+    let decode = |name: &mut String, encoded: &str| {
+        if name != encoded || !encoded.contains(['+', '%']) {
+            return;
+        }
+        // Replace spaces before unescaping, so %2B stays a literal plus.
+        let spaced = encoded.replace('+', " ");
+        if let Ok(decoded) = percent_encoding::percent_decode_str(&spaced).decode_utf8() {
+            *name = decoded.into_owned();
+        }
+    };
+    decode(&mut track.name, &track_title);
+    if let [artist_ref] = track.artists.as_mut_slice() {
+        decode(&mut artist_ref.name, &artist);
+    }
+    if let Some(album) = &mut track.album {
+        decode(&mut album.name, &album_title);
+    }
 }
 
 /// Track and episode details for the given URIs, in one batched request.
@@ -1641,6 +1722,74 @@ async fn metadata_tolerating(
     }
     let response = session.spclient().get_extended_metadata(request).await?;
     answers_tolerating(&asked, tolerated, response)
+}
+
+/// Song details looked up for queues, by URI. Bounded: a long session
+/// starts over rather than grow without end.
+static DETAILS: std::sync::Mutex<Option<HashMap<String, PlayableItem>>> =
+    std::sync::Mutex::new(None);
+const DETAILS_LIMIT: usize = 2000;
+
+/// Whether an item is only a URI: Soloist sends its later queue entries
+/// without names or lengths.
+fn bare(item: &PlayableItem) -> bool {
+    match item {
+        PlayableItem::Track(track) => track.name.is_empty(),
+        PlayableItem::Episode(episode) => episode.name.is_empty(),
+    }
+}
+
+/// Fills in the details of queue entries that came as bare URIs, from the
+/// cache or one batched metadata read. What cannot be read stays as it was.
+pub async fn fill_details(session: &Session, queue: &mut crate::api::models::Queue) {
+    let mut found: HashMap<String, PlayableItem> = HashMap::new();
+    let mut missing = Vec::new();
+    {
+        let cache = DETAILS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for item in queue.currently_playing.iter().chain(&queue.queue) {
+            if !bare(item) || found.contains_key(item.uri()) {
+                continue;
+            }
+            match cache.as_ref().and_then(|cache| cache.get(item.uri())) {
+                Some(details) => {
+                    found.insert(item.uri().to_string(), details.clone());
+                }
+                None => missing.extend(SpotifyUri::from_uri(item.uri()).ok()),
+            }
+        }
+    }
+    if !missing.is_empty() {
+        let tolerated = missing.iter().map(SpotifyUri::to_uri).collect();
+        match metadata_tolerating(session, missing.iter(), &tolerated).await {
+            Ok(read) => {
+                let mut cache = DETAILS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let cache = cache.get_or_insert_with(HashMap::new);
+                if cache.len() + read.len() > DETAILS_LIMIT {
+                    cache.clear();
+                }
+                for (uri, details) in read {
+                    cache.insert(uri.clone(), details.clone());
+                    found.insert(uri, details);
+                }
+            }
+            Err(error) => log::debug!("queue details unavailable: {error:?}"),
+        }
+    }
+    for item in queue
+        .currently_playing
+        .iter_mut()
+        .chain(queue.queue.iter_mut())
+    {
+        if bare(item)
+            && let Some(details) = found.get(item.uri())
+        {
+            *item = details.clone();
+        }
+    }
 }
 
 /// Every song of `albums`, album by album in the order given and each in its
@@ -1916,6 +2065,26 @@ fn iso8601(timestamp_ms: i64) -> Option<String> {
 #[cfg(test)]
 mod tests {
 
+    #[test]
+    fn only_queue_entries_without_a_name_are_looked_up() {
+        let bare_track = PlayableItem::Track(Track {
+            uri: "spotify:track:a".into(),
+            ..Default::default()
+        });
+        let named = PlayableItem::Track(Track {
+            uri: "spotify:track:b".into(),
+            name: "Song".into(),
+            ..Default::default()
+        });
+        let bare_episode = PlayableItem::Episode(Episode {
+            uri: "spotify:episode:c".into(),
+            ..Default::default()
+        });
+        assert!(bare(&bare_track));
+        assert!(bare(&bare_episode));
+        assert!(!bare(&named));
+    }
+
     /// Pathfinder's counts arrive as strings of digits; rows without a
     /// track URI or a count are left out, and every row counts toward the
     /// page's length.
@@ -1942,6 +2111,23 @@ mod tests {
             super::play_counts_from(&serde_json::json!({}), &mut counts),
             0
         );
+    }
+
+    #[test]
+    fn a_malformed_upcoming_release_is_left_out() {
+        let artist = serde_json::from_str(include_str!("testdata/artist-prerelease.json")).unwrap();
+        assert!(super::upcoming_release(&artist).is_some());
+        assert!(super::upcoming_release(&serde_json::json!({"preRelease": "odd"})).is_none());
+        assert!(super::upcoming_release(&serde_json::json!({})).is_none());
+    }
+
+    #[test]
+    fn an_artist_overview_carries_its_monthly_listeners() {
+        let body = serde_json::json!({"data": {"artistUnion": {
+            "stats": {"followers": 52, "monthlyListeners": 8_123_456}
+        }}});
+        assert_eq!(super::monthly_listeners(&body), Some(8_123_456));
+        assert_eq!(super::monthly_listeners(&serde_json::json!({})), None);
     }
 
     /// A lost reply is uncertain, including when the server accepted the write.
@@ -2410,6 +2596,78 @@ mod tests {
         );
         assert_eq!(track.duration_ms, 180_000);
         assert_eq!(track.uri, "spotify:local:Artist:Album:Song:180");
+    }
+
+    #[test]
+    fn local_track_labels_decode_uri_components_without_changing_the_uri() {
+        let uri = "spotify:local:Tan+Bi%C3%B3nica:Boquitas+Pintadas:Tel%C3%A9fonos:180";
+        let local = item(&row(uri, "", 0), &HashMap::new());
+        let Some(PlayableItem::Track(track)) = local.item else {
+            panic!("a local file is a track");
+        };
+        assert_eq!(track.name, "Teléfonos");
+        assert_eq!(track.artist_names(), "Tan Biónica");
+        assert_eq!(track.album.unwrap().name, "Boquitas Pintadas");
+        assert_eq!(track.uri, uri);
+        assert_eq!(track.duration_ms, 180_000);
+    }
+
+    #[test]
+    fn local_track_labels_decode_once_and_preserve_invalid_utf8() {
+        for (encoded, expected) in [
+            ("A+B", "A B"),
+            ("C%2B%2B", "C++"),
+            ("100%25+Pure", "100% Pure"),
+            ("%252B", "%2B"),
+            ("%FF+Name", "%FF+Name"),
+            ("%C3%28", "%C3%28"),
+            ("Already decoded", "Already decoded"),
+            ("", ""),
+        ] {
+            let uri = format!("spotify:local:{encoded}:{encoded}:{encoded}:180");
+            let local = item(&row(&uri, "", 0), &HashMap::new());
+            let Some(PlayableItem::Track(track)) = local.item else {
+                panic!("a local file is a track");
+            };
+            assert_eq!(track.name, expected);
+            assert_eq!(track.artist_names(), expected);
+            assert_eq!(
+                track.album.as_ref().map_or("", |album| &album.name),
+                expected
+            );
+            assert_eq!(track.uri, uri);
+            // A corrected row can be cached and restored repeatedly.
+            let mut restored: Track =
+                serde_json::from_str(&serde_json::to_string(&track).unwrap()).unwrap();
+            normalize_local_track_labels(&mut restored);
+            normalize_local_track_labels(&mut restored);
+            assert_eq!(restored, track);
+        }
+    }
+
+    #[test]
+    fn local_track_labels_preserve_custom_names_and_nonlocal_tracks() {
+        let local = item(
+            &row("spotify:local:A+B:C%2BD:%252B:180", "", 0),
+            &HashMap::new(),
+        );
+        let Some(PlayableItem::Track(mut track)) = local.item else {
+            panic!("a local file is a track");
+        };
+        track.name = "Custom %2B+title".into();
+        track.artists[0].name = "Custom+artist".into();
+        track.album.as_mut().unwrap().name = "Custom%25album".into();
+        let custom = track.clone();
+        normalize_local_track_labels(&mut track);
+        assert_eq!(track, custom);
+
+        for uri in [TRACK, "spotify:local:malformed"] {
+            track.uri = uri.into();
+            track.name = "A+B".into();
+            let unchanged = track.clone();
+            normalize_local_track_labels(&mut track);
+            assert_eq!(track, unchanged);
+        }
     }
 
     #[test]

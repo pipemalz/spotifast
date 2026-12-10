@@ -10,6 +10,7 @@ pub(crate) mod friends;
 pub mod home;
 mod keys;
 pub mod library;
+mod line;
 pub mod login;
 mod lyrics;
 pub mod new_releases;
@@ -21,6 +22,8 @@ pub mod search;
 pub mod settings;
 pub mod show;
 pub mod sidebar;
+pub mod skin_cards;
+mod soloist;
 pub mod topbar;
 mod update;
 pub mod widgets;
@@ -51,6 +54,30 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         toasts(app, ctx, 20.0);
         caption_buttons(ui, &app.palette, app.locale);
         fastframe_titlebar::resize(ui);
+        return;
+    }
+    let soloist_view = app.soloist_view();
+    if soloist_view != crate::app::SoloistView::App {
+        player_bar::end_tint_session(ctx);
+        if soloist_view == crate::app::SoloistView::Loading {
+            login::show(app, ui, true);
+        } else {
+            soloist::onboarding(app, ui);
+        }
+        toasts(app, ctx, 20.0);
+        caption_buttons(ui, &app.palette, app.locale);
+        fastframe_titlebar::resize(ui);
+        return;
+    }
+    #[cfg(feature = "milkdrop")]
+    if app.immersive() {
+        if lyrics::immersive(app, ui) {
+            player_bar::show(app, ui);
+        }
+        lyrics::immersive_click(app, ui);
+        devices::popup(app, ctx);
+        dialogs::show(app, ctx);
+        toasts(app, ctx, theme::PLAYER_BAR_HEIGHT + 16.0);
         return;
     }
     if titlebar_spans_window(cfg!(target_os = "macos"), fastframe_titlebar::enabled()) {
@@ -128,7 +155,7 @@ fn keep_room_for_panels(app: &App, ctx: &Context) {
         panels && (app.show_queue_panel || app.show_lyrics_panel || app.show_friends_panel),
     )
     .round();
-    let id = Id::new("main-min-width");
+    let id = Id::unique("main-min-width");
     let sent = ctx.data(|data| data.get_temp::<f32>(id));
     // The window starts at MAIN_MIN_SIZE, so there is nothing to send until
     // the panels need more.
@@ -155,9 +182,11 @@ pub(crate) struct PanelFit {
 /// least its top bar needs (#624). The width chosen for the panel stays in
 /// the settings and comes back once the window widens again.
 ///
-/// `room` is what the panel and everything after it share.
+/// `room` is what the panel and everything after it share. `ui` is the one
+/// the panel is shown in: since egui 0.37 a panel's id comes from its parent
+/// `Ui` and its salt.
 pub(crate) fn yielding_panel(
-    ctx: &Context,
+    ui: &egui::Ui,
     id: &str,
     range: std::ops::RangeInclusive<f32>,
     chosen: f32,
@@ -170,7 +199,8 @@ pub(crate) fn yielding_panel(
     // its handle, hand it back the chosen width, either way: a resize made
     // elsewhere (the fullscreen queue column shares the queue width) shows
     // here too, and the panel never writes a stale width back over it.
-    let id = Id::new(id);
+    let ctx = ui.ctx();
+    let id = ui.make_persistent_id(id);
     if !ctx.is_being_dragged(id.with("__resize"))
         && let Some(mut state) = egui::containers::panel::PanelState::load(ctx, id)
         && (state.outer_rect.width() - width).abs() > 0.5
@@ -184,15 +214,24 @@ pub(crate) fn yielding_panel(
     }
 }
 
-/// Whether the person is dragging this panel's resize handle right now.
-pub(crate) fn panel_dragged(ctx: &Context, id: &str) -> bool {
-    ctx.is_being_dragged(Id::new(id).with("__resize"))
+/// Whether the person is dragging the resize handle of the panel `id`
+/// shown in `ui` right now.
+pub(crate) fn panel_dragged(ui: &egui::Ui, id: &str) -> bool {
+    ui.ctx()
+        .is_being_dragged(ui.make_persistent_id(id).with("__resize"))
 }
 
 /// Whether a panel's new width is one the person chose: it moved while not
 /// held back by the page, or by their own drag.
-pub(crate) fn panel_width_chosen(ctx: &Context, id: &str, fit: &PanelFit) -> bool {
-    !fit.yielding || panel_dragged(ctx, id)
+pub(crate) fn panel_width_chosen(ui: &egui::Ui, id: &str, fit: &PanelFit) -> bool {
+    !fit.yielding || panel_dragged(ui, id)
+}
+
+/// The id of the panel `id` shown in the root `Ui`, as the app shows its
+/// side panels and player bar.
+#[cfg(test)]
+pub(crate) fn root_panel_id(id: &str) -> Id {
+    egui::ViewportId::ROOT.root_ui_id().with(id)
 }
 
 /// Keeps the most recent loading preview of each metadata type available to
@@ -208,8 +247,8 @@ fn loading_preview<T>(
 where
     T: Send + Sync + 'static,
 {
-    let memory_id = Id::new("collection-loading-preview");
-    let key = Id::new(key);
+    let memory_id = Id::unique("collection-loading-preview");
+    let key = Id::unique(key);
     if details.get().is_some() {
         ctx.data(|data| data.get_temp::<(Id, Arc<T>)>(memory_id))
             .filter(|(stored_key, _)| *stored_key == key)
@@ -290,12 +329,16 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
             // The wash belongs to the page's hero, so it scrolls away with
             // it. The page's offset is known once it has been laid out, so
             // the previous frame's serves.
-            let scrolled_id = Id::new(("page-scrolled", page.encode()));
+            let scrolled_id = Id::unique(("page-scrolled", page.encode()));
             let scrolled = ui
                 .ctx()
                 .data(|data| data.get_temp::<f32>(scrolled_id))
                 .unwrap_or(0.0);
-            if let Some((top, bottom)) = header_wash(&palette, overview, tint) {
+            let countdown = matches!(&page, Page::Album(id)
+                if app.album_pages.get(id).is_some_and(|page| page.prerelease.is_some()));
+            // Countdown pages own their hero gradient. The generic artwork wash
+            // otherwise leaves an unrelated color band behind the search bar.
+            if !countdown && let Some((top, bottom)) = header_wash(&palette, overview, tint) {
                 widgets::paint_vertical_gradient(ui, header_rect(rect, scrolled), top, bottom);
             }
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
@@ -307,17 +350,23 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
             // One banner at a time: a song that will not play matters more
             // than a slow app, which waits its turn.
             if app.dialog.is_none() && page != Page::Settings {
-                if app.audio_key_banner {
+                if app.soloist_waiting() {
+                    soloist::banner(app, ui);
+                } else if app.audio_key_banner {
                     audio_key_banner(app, ui);
                 } else if app.slow_banner {
                     slow_banner(app, ui);
                 }
             }
+            let page_key = page.encode();
+            let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+            if let Some((_, offset)) = app.restore_scroll.take().filter(|(at, _)| *at == page_key) {
+                area = area.vertical_scroll_offset(offset);
+            }
             let scroll = crate::autoscroll::show(
                 ui,
-                egui::ScrollArea::vertical()
-                    .id_salt(("page", page.encode()))
-                    .auto_shrink([false, false]),
+                ("page", &page_key),
+                area,
                 egui::Vec2b::new(false, true),
                 |ui| {
                     Frame::new()
@@ -352,9 +401,15 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
                     }
                 },
             );
+            app.page_scroll = Some((page_key, scroll.state.clamped_offset().y));
             ui.ctx()
-                .data_mut(|data| data.insert_temp(scrolled_id, scroll.state.offset.y));
-            header_shadow(ui, scroll.inner_rect, scroll.state.offset.y, palette.dark);
+                .data_mut(|data| data.insert_temp(scrolled_id, scroll.state.clamped_offset().y));
+            header_shadow(
+                ui,
+                scroll.inner_rect,
+                scroll.state.clamped_offset().y,
+                palette.dark,
+            );
         });
 }
 
@@ -373,14 +428,15 @@ fn slow_banner(app: &mut App, ui: &mut egui::Ui) {
     banner(
         app,
         ui,
-        &gettext(locale, "Spotify is being slow on the shared app."),
+        &gettext(locale, "Spotify is being slow on the shared sign-in."),
         &gettext(
             locale,
-            "Spotifast no longer offers the shared app, and Spotify can stop accepting it at any time. Set up your own free Spotify app and you won't have to wait.",
+            "Spotifast no longer offers the shared sign-in, and Spotify can stop accepting it at any time. Register Spotifast and you won't have to wait.",
         ),
-        [
+        false,
+        vec![
             (
-                gettext(locale, "Set up personal app"),
+                gettext(locale, "Register Spotifast"),
                 Action::OpenPersonalAppSetup,
             ),
             (
@@ -390,7 +446,7 @@ fn slow_banner(app: &mut App, ui: &mut egui::Ui) {
                 Action::OpenUrl(SLOW_BANNER_GUIDE.into()),
             ),
         ],
-        Action::CloseSlowBanner,
+        Some(Action::CloseSlowBanner),
     );
 }
 
@@ -411,7 +467,8 @@ fn audio_key_banner(app: &mut App, ui: &mut egui::Ui) {
             locale,
             "Spotify refused the key that unlocks the audio. Spotifast can't fix that, but it sometimes clears up on its own. You can still play on your phone or another Spotify device.",
         ),
-        [
+        false,
+        vec![
             (
                 gettext(locale, "Play on another device"),
                 Action::PlayOnAnotherDevice,
@@ -421,20 +478,21 @@ fn audio_key_banner(app: &mut App, ui: &mut egui::Ui) {
                 Action::OpenUrl(AUDIO_KEY_GUIDE.into()),
             ),
         ],
-        Action::CloseAudioKeyBanner,
+        Some(Action::CloseAudioKeyBanner),
     );
 }
 
-/// A notice under the top bar: a bold line, a sentence or two, a main and
-/// a secondary button, and a close button.
+/// A notice under the top bar: a bold line, with a spinner while `busy`, a
+/// sentence or two, its buttons with the main one first, and a close button
+/// unless the notice goes by itself.
 fn banner(
     app: &mut App,
     ui: &mut egui::Ui,
     title: &str,
     text: &str,
-    [(primary, primary_action), (secondary, secondary_action)]: [(std::borrow::Cow<'static, str>, Action);
-        2],
-    close: Action,
+    busy: bool,
+    buttons: Vec<(std::borrow::Cow<'static, str>, Action)>,
+    close: Option<Action>,
 ) {
     use crate::i18n::gettext;
     let palette = app.palette;
@@ -458,28 +516,34 @@ fn banner(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if theme::icon_button(
-                    ui,
-                    Icon::X,
-                    16.0,
-                    palette.secondary,
-                    palette.text,
-                    &gettext(locale, "Close banner"),
-                )
-                .clicked()
+                if let Some(close) = close
+                    && theme::icon_button(
+                        ui,
+                        Icon::X,
+                        16.0,
+                        palette.secondary,
+                        palette.text,
+                        &gettext(locale, "Close banner"),
+                    )
+                    .clicked()
                 {
                     app.actions.push(close);
                 }
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(title)
-                                .font(theme::bold(14.0))
-                                .color(palette.text),
-                        )
-                        .wrap(),
-                    );
+                    ui.horizontal(|ui| {
+                        if busy {
+                            theme::spinner(ui, 14.0, palette.accent);
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(title)
+                                    .font(theme::bold(14.0))
+                                    .color(palette.text),
+                            )
+                            .wrap(),
+                        );
+                    });
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(text)
@@ -488,15 +552,16 @@ fn banner(
                         )
                         .wrap(),
                     );
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if theme::pill_button(ui, &palette, &primary, true).clicked() {
-                            app.actions.push(primary_action);
-                        }
-                        if theme::pill_button(ui, &palette, &secondary, false).clicked() {
-                            app.actions.push(secondary_action);
-                        }
-                    });
+                    if !buttons.is_empty() {
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for (index, (label, action)) in buttons.into_iter().enumerate() {
+                                if theme::pill_button(ui, &palette, &label, index == 0).clicked() {
+                                    app.actions.push(action);
+                                }
+                            }
+                        });
+                    }
                 });
             });
         });
@@ -662,7 +727,7 @@ fn toasts(app: &mut App, ctx: &egui::Context, bottom_offset: f32) {
         return;
     }
     let palette = app.palette;
-    egui::Area::new(egui::Id::new("toasts"))
+    egui::Area::new(egui::Id::unique("toasts"))
         .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -bottom_offset))
         .order(egui::Order::Tooltip)
         .interactable(false)

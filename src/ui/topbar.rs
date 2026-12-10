@@ -48,7 +48,7 @@ const LEAD_GUESS: f32 = super::widgets::PAGE_PADDING + 2.0 * 32.0 + 3.0 * ITEM_S
 const BADGE_CHIP: f32 = 15.0 + BADGE_PADDING_Y;
 
 fn lead_id() -> egui::Id {
-    egui::Id::new("topbar-lead")
+    egui::Id::unique("topbar-lead")
 }
 
 /// The narrowest the bar, and so the page under it, can be before its
@@ -128,7 +128,7 @@ fn badge(
     // Collapsed to its icon the badge has no text on screen, so its label
     // reaches a screen reader as the widget's name.
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), galley.text())
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), galley.text())
     });
     ui.painter().rect_filled(
         rect,
@@ -169,6 +169,7 @@ fn nav_button(
             Sense::hover()
         },
     );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tooltip));
     if ui.is_rect_visible(rect) {
         let fill = if palette.dark {
             egui::Color32::from_black_alpha(90)
@@ -178,13 +179,14 @@ fn nav_button(
         ui.painter().circle_filled(rect.center(), 16.0, fill);
         let color = if !enabled {
             palette.dim
-        } else if response.hovered() {
+        } else if response.hovered() || response.has_focus() {
             palette.text
         } else {
             palette.secondary
         };
         theme::paint_icon(ui, icon, rect, 20.0, color);
     }
+    theme::focus_ring(ui, &response);
     if enabled {
         response.on_hover_text(tooltip)
     } else {
@@ -282,7 +284,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
             // The badges sit at the right end but grow with their text, so
             // measure them here, before the search field takes its share.
-            let remote_now = app.now_playing().filter(|now| !now.local);
+            let remote_now = app
+                .now_playing()
+                .filter(|now| !now.local && !app.targets_own_soloist());
             let device_icon = remote_now
                 .as_ref()
                 .and_then(|now| now.device_kind.as_deref())
@@ -324,6 +328,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     + badge_width(update_galley.as_ref(), UPDATE_BADGE_PADDING, labels)
             };
             let controls = RIGHT_CONTROLS_WIDTH
+                - if !app.visualizers_available() {
+                    ICON_BUTTON_SIZE + ITEM_SPACING
+                } else {
+                    0.0
+                }
                 + if !app.network_reachable {
                     ICON_BUTTON_SIZE + 4.0
                 } else {
@@ -343,8 +352,27 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ui.ctx().data_mut(|data| data.insert_temp(lead_id(), lead));
             let fit = topbar_fit(search_room, controls, badges(true), badges(false));
             let search_width = fit.search;
-            let id = egui::Id::new("global-search");
+            let id = egui::Id::unique("global-search");
             let before = app.search.query.clone();
+            if app.search.focus_requested {
+                app.search.focus_requested = false;
+                // As in browsers, select the query on focus so typing replaces
+                // it. Apply the selection before the field draws: egui handles
+                // typed text inside `TextEdit::show`, so a character arriving
+                // this frame must already see the selection.
+                let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+                let end = app.search.query.chars().count();
+                if end > 0 {
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(end),
+                        )));
+                    state.store(ui.ctx(), id);
+                }
+                ui.memory_mut(|memory| memory.request_focus(id));
+            }
             let selected = egui::TextEdit::load_state(ui.ctx(), id)
                 .and_then(|state| state.cursor.char_range())
                 .is_some_and(|range| !range.is_empty());
@@ -357,10 +385,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 &gettext(locale, "What do you want to play?"),
                 search_width,
             );
-            if app.search.focus_requested {
-                app.search.focus_requested = false;
-                response.request_focus();
-            }
             // Clear empties the field and hands it focus in the same frame.
             // Neither should leave the page: only typing a query does.
             let cleared = app.search.query.is_empty() && !before.is_empty();
@@ -402,8 +426,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     .unwrap_or_default();
                 let (rect, response) =
                     ui.allocate_exact_size(Vec2::splat(AVATAR_SIZE), Sense::click());
+                let account_label = if name.is_empty() {
+                    gettext(locale, "Account")
+                } else {
+                    name.as_str().into()
+                };
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &account_label)
+                });
                 if ui.is_rect_visible(rect) {
-                    let fill = if response.hovered() {
+                    let fill = if response.hovered() || response.has_focus() {
                         palette.surface_hover
                     } else {
                         palette.surface
@@ -439,12 +471,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         }
                     }
                 }
+                theme::focus_ring(ui, &response);
                 let response = response.on_hover_text(&name);
-                egui::Popup::menu(&response)
-                    .frame(super::widgets::menu_frame(&palette))
-                    .align(egui::RectAlign::BOTTOM_END)
-                    .show(|ui| {
-                        ui.set_width(200.0);
+                fastframe_ui::Menu::new()
+                    .min_width(200.0)
+                    .max_width(200.0)
+                    .placement(fastframe_ui::PopoverPlacement::BottomEnd)
+                    .show(&response, |menu| {
+                        let ui = menu.ui();
                         ui.add_space(4.0);
                         // The plan sits right under the name, as one block:
                         // a row of its own each would put a control's height
@@ -466,6 +500,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 }
                             });
                         });
+                        let ui = menu;
                         super::widgets::menu_separator(ui, &palette);
                         if super::widgets::menu_item(
                             ui,
@@ -537,22 +572,23 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 {
                     app.actions.push(Action::Open(Page::Settings));
                 }
-                if theme::icon_button(
-                    ui,
-                    Icon::AudioLines,
-                    ICON_BUTTON_ICON,
-                    if app.settings.milkdrop_open {
-                        palette.accent
-                    } else {
-                        palette.secondary
-                    },
-                    palette.text,
-                    super::keys::platform_shortcut(
-                        &gettext(locale, "MilkDrop visualiser (Ctrl+Shift+K)"),
-                        &gettext(locale, "MilkDrop visualiser (Cmd+Shift+K)"),
-                    ),
-                )
-                .clicked()
+                if app.visualizers_available()
+                    && theme::icon_button(
+                        ui,
+                        Icon::AudioLines,
+                        ICON_BUTTON_ICON,
+                        if app.settings.milkdrop_open {
+                            palette.accent
+                        } else {
+                            palette.secondary
+                        },
+                        palette.text,
+                        super::keys::platform_shortcut(
+                            &gettext(locale, "MilkDrop visualiser (Ctrl+Shift+K)"),
+                            &gettext(locale, "MilkDrop visualiser (Cmd+Shift+K)"),
+                        ),
+                    )
+                    .clicked()
                 {
                     app.actions.push(Action::ToggleWinampMilkdrop);
                 }
@@ -563,8 +599,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     palette.secondary,
                     palette.text,
                     super::keys::platform_shortcut(
-                        &gettext(locale, "Winamp mini player (Ctrl+M)"),
-                        &gettext(locale, "Winamp mini player (Cmd+Shift+M)"),
+                        &gettext(locale, "Mini player (Ctrl+M)"),
+                        &gettext(locale, "Mini player (Cmd+Shift+M)"),
                     ),
                 )
                 .clicked()

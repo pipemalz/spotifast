@@ -249,7 +249,7 @@ fn output_picker(app: &mut App, ui: &mut egui::Ui) {
     let locale = app.locale;
     let open_id = ui.make_persistent_id("audio-output-open");
     let mut open = ui.data(|data| data.get_temp::<bool>(open_id).unwrap_or(false));
-    super::widgets::menu_separator(ui, &palette);
+    super::widgets::picker_separator(ui, &palette);
     let system_default = gettext(locale, "System default").into_owned();
     let label = gettext(locale, "Audio output");
     let current = app.settings.audio_device.clone();
@@ -261,8 +261,7 @@ fn output_picker(app: &mut App, ui: &mut egui::Ui) {
         .as_deref()
         .map(|saved| saved_output_name(saved, listed).to_string());
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_ref()));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label.as_ref()));
     if response.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(6), palette.surface_hover);
@@ -348,7 +347,7 @@ fn output_picker(app: &mut App, ui: &mut egui::Ui) {
                 .min_scrolled_height(height)
                 .show(ui, |ui| {
                     for (choice, name, selected) in choices {
-                        if super::widgets::menu_item(
+                        if super::widgets::picker_item(
                             ui,
                             &palette,
                             Some(if selected { Icon::Check } else { Icon::Speaker }),
@@ -380,14 +379,14 @@ pub fn popup(app: &mut App, ctx: &egui::Context) {
     let palette = app.palette;
     let locale = app.locale;
     let button = ctx
-        .data(|data| data.get_temp::<Rect>(egui::Id::new(BUTTON_RECT_ID)))
+        .data(|data| data.get_temp::<Rect>(egui::Id::unique(BUTTON_RECT_ID)))
         .unwrap_or_else(|| Rect::from_min_size(pos2(400.0, 400.0), vec2(0.0, 0.0)));
     let width = 320.0;
     let position = pos2(
         (button.right() - width).max(8.0),
         (button.top() - 12.0).max(8.0),
     );
-    let area = egui::Area::new(egui::Id::new("devices-popup"))
+    let area = egui::Area::new(egui::Id::unique("devices-popup"))
         .order(egui::Order::Foreground)
         .fixed_pos(position)
         .pivot(egui::Align2::LEFT_BOTTOM)
@@ -421,6 +420,11 @@ pub fn popup(app: &mut App, ctx: &egui::Context) {
                 });
                 ui.add_space(4.0);
                 let local_id = app.local_device_id.clone();
+                let soloist_id = app.soloist_device_id.clone();
+                // Offer one local destination once the managed player is
+                // ready. Keep an actually playing built-in engine visible;
+                // switching Soloist off in Settings restores its idle row.
+                let hide_builtin = soloist_id.is_some() && !app.local.is_active();
                 let mut devices: Vec<Device> = app.devices.clone();
                 if app.local_ready
                     && let Some(local_id) = &local_id
@@ -479,6 +483,11 @@ pub fn popup(app: &mut App, ctx: &egui::Context) {
                     .map(OutputRow::Device)
                     .chain(waiting.into_iter().map(OutputRow::Receiver))
                     .collect();
+                if hide_builtin {
+                    rows.retain(|row| {
+                        row.identity().is_none_or(|id| Some(id) != local_id.as_deref())
+                    });
+                }
                 rank_outputs(
                     &mut rows,
                     &app.device_history,
@@ -489,15 +498,15 @@ pub fn popup(app: &mut App, ctx: &egui::Context) {
                 let max_height = (position.y - ctx.content_rect().top() - 62.0).clamp(52.0, 416.0);
                 crate::autoscroll::show(
                     ui,
+                    "connect-device-list",
                     egui::ScrollArea::vertical()
-                        .id_salt("connect-device-list")
                         // Grow past the Area's remembered height when discovery
                         // adds devices. Short lists still shrink to their contents.
                         .min_scrolled_height(max_height)
                         .max_height(max_height),
                     egui::Vec2b::new(false, true),
                     |ui| {
-                        if !app.local_ready {
+                        if !app.local_ready && soloist_id.is_none() {
                             enable_playback_row(app, ui);
                         }
                         if rows.is_empty() && app.local_ready {
@@ -522,8 +531,11 @@ pub fn popup(app: &mut App, ctx: &egui::Context) {
                                     return;
                                 };
                                 let is_local = device.id.is_some() && device.id == local_id;
+                                let is_soloist = device.id.is_some() && device.id == soloist_id;
                                 let active = device.id.is_some() && device.id == active_id;
-                                let name = if is_local {
+                                let name = if is_soloist {
+                                    gettext(locale, "This computer").into_owned()
+                                } else if is_local {
                                     // Translators: {name} is the name this computer uses in Spotify Connect.
                                     gettext(locale, "{name} (this computer)")
                                         .replace("{name}", &device.name)
@@ -534,6 +546,9 @@ pub fn popup(app: &mut App, ctx: &egui::Context) {
                                     vec2(ui.available_width(), 52.0),
                                     Sense::click(),
                                 );
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(egui::Role::Button, true, &name)
+                                });
                                 if response.hovered() {
                                     ui.painter().rect_filled(
                                         rect,
@@ -541,12 +556,12 @@ pub fn popup(app: &mut App, ctx: &egui::Context) {
                                         palette.surface_hover,
                                     );
                                 }
-                                let color = if active { palette.accent } else { palette.text };
+                                let color = if active && !is_soloist { palette.accent } else { palette.text };
                                 let icon_rect = Rect::from_center_size(
                                     pos2(rect.left() + 24.0, rect.center().y),
                                     egui::Vec2::splat(22.0),
                                 );
-                                device_icon(&device.kind)
+                                (if is_soloist { Icon::Laptop } else { device_icon(&device.kind) })
                                     .image(color, 22.0)
                                     .paint_at(ui, icon_rect);
                                 let painter = ui.painter().with_clip_rect(rect);
@@ -559,7 +574,9 @@ pub fn popup(app: &mut App, ctx: &egui::Context) {
                                     theme::medium(14.0),
                                     color,
                                 );
-                                let status = if active {
+                                let status = if is_soloist {
+                                    "Soloist".to_owned()
+                                } else if active {
                                     gettext(locale, "Listening on this device").into_owned()
                                 } else if device.is_restricted {
                                     gettext(locale, "Restricted").into_owned()
@@ -573,7 +590,7 @@ pub fn popup(app: &mut App, ctx: &egui::Context) {
                                     egui::Align2::LEFT_CENTER,
                                     status,
                                     theme::regular(12.0),
-                                    if active {
+                                    if active && !is_soloist {
                                         palette.accent
                                     } else {
                                         palette.secondary
@@ -581,7 +598,12 @@ pub fn popup(app: &mut App, ctx: &egui::Context) {
                                 );
                                 if active {
                                     let dot = pos2(rect.right() - 16.0, rect.center().y);
-                                    ui.painter().circle_filled(dot, 4.0, palette.accent);
+                                    if is_soloist {
+                                        Icon::Check.image(palette.secondary, 16.0).paint_at(ui,
+                                            Rect::from_center_size(dot, egui::Vec2::splat(16.0)));
+                                    } else {
+                                        ui.painter().circle_filled(dot, 4.0, palette.accent);
+                                    }
                                 }
                                 if response.clicked()
                                     && !active
@@ -593,7 +615,7 @@ pub fn popup(app: &mut App, ctx: &egui::Context) {
                         }
                     },
                 );
-                if app.local_ready {
+                if app.local_ready && !hide_builtin {
                     output_picker(app, ui);
                 }
             });

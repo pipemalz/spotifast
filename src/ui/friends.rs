@@ -22,7 +22,7 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
     let fit = super::yielding_panel(
-        ui.ctx(),
+        ui,
         "friends-panel",
         theme::SIDE_PANEL_MIN_WIDTH..=560.0,
         app.settings.queue_width,
@@ -80,7 +80,7 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
     // between the two never moves the page.
     let width = response.response.rect.width();
     if (width - app.settings.queue_width).abs() > 1.0
-        && super::panel_width_chosen(ui.ctx(), "friends-panel", &fit)
+        && super::panel_width_chosen(ui, "friends-panel", &fit)
     {
         app.settings.queue_width = width;
         app.actions.push(Action::SettingsChanged);
@@ -90,6 +90,24 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
 fn contents(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
+    if app.settings.soloist_enabled
+        && !app.local_ready
+        && app.friends.get().is_none_or(Vec::is_empty)
+    {
+        let galley = crate::bidi::layout(
+            ui.painter(),
+            &gettext(locale, "Connect Spotify to see listening activity."),
+            theme::regular(13.0),
+            palette.secondary,
+            ui.available_width(),
+            usize::MAX,
+            None,
+        );
+        ui.add(egui::Label::new(galley));
+        ui.add_space(8.0);
+        super::settings::spotify_access_control(app, ui);
+        return;
+    }
     match &app.friends {
         Loadable::NotLoaded | Loadable::Loading => widgets::loading_row(ui, &palette, locale),
         Loadable::Failed(error) => {

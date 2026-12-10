@@ -52,7 +52,7 @@ fn entry_play_uri(app: &App, entry: &Entry) -> Option<String> {
     if entry.liked {
         app.user
             .as_ref()
-            .map(|user| format!("spotify:user:{}:collection", user.id))
+            .map(|user| crate::link::liked_songs_uri(&user.id))
     } else if entry.uri.is_empty() {
         None
     } else {
@@ -86,7 +86,7 @@ fn cover_play_button(
     let playing = current_context && app.believed_playing();
     let play = ui.interact(
         cover_rect,
-        ui.id().with(("library-cover-play", index)),
+        ui.scope_id().with(("library-cover-play", index)),
         Sense::click(),
     );
     let play_hover = play.hovered();
@@ -167,7 +167,11 @@ fn grid_play_button(
     };
     let rect = grid_play_rect(cover_rect);
     let size = rect.width();
-    let button = ui.interact(rect, ui.id().with("library-grid-play"), Sense::click());
+    let button = ui.interact(
+        rect,
+        ui.scope_id().with("library-grid-play"),
+        Sense::click(),
+    );
     let playing = playing_here && app.believed_playing();
     let label = if playing {
         // Translators: The play button on a Library card. {name} is the playlist, album, artist, or podcast.
@@ -178,7 +182,7 @@ fn grid_play_button(
     }
     .replace("{name}", &entry.name);
     button.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label.clone())
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label.clone())
     });
     if parent.hovered() || playing_here || button.has_focus() {
         let fill = if button.hovered() {
@@ -381,38 +385,23 @@ fn sort_menu(app: &mut App, ui: &mut egui::Ui, shelf: Filter, selected: LibraryS
         .corner_radius(12)
         .min_size(vec2(0.0, 28.0)),
     );
-    egui::Popup::menu(&response)
-        .frame(super::widgets::menu_frame(&app.palette))
-        .show(|ui| {
-            let width = labels
-                .iter()
-                .map(|(_, label)| {
-                    ui.painter()
-                        .layout_no_wrap(label.to_string(), theme::regular(13.5), app.palette.text)
-                        .size()
-                        .x
-                })
-                .fold(140.0_f32, f32::max)
-                + 52.0;
-            ui.set_width(width.min(ui.ctx().content_rect().width() - 24.0));
-            for (sort, label) in &labels {
-                if !sort.supports(shelf)
-                    || (*sort == LibrarySort::Library && shelf == Filter::Playlists)
-                    || (*sort == LibrarySort::Local && app.settings.sidebar_order.is_empty())
-                {
-                    continue;
-                }
-                if super::widgets::menu_item(
-                    ui,
-                    &app.palette,
-                    (*sort == selected).then_some(Icon::Check),
-                    label,
-                ) {
-                    app.actions
-                        .push(Action::SetLibrarySort { shelf, sort: *sort });
-                }
+    fastframe_ui::Menu::new().show(&response, |ui| {
+        for (sort, label) in &labels {
+            if !sort.supports(shelf)
+                || (*sort == LibrarySort::Library && shelf == Filter::Playlists)
+                || (*sort == LibrarySort::Local && app.settings.sidebar_order.is_empty())
+            {
+                continue;
             }
-        });
+            if ui
+                .add(fastframe_ui::MenuItem::new(label.as_ref()).checked(*sort == selected))
+                .clicked()
+            {
+                app.actions
+                    .push(Action::SetLibrarySort { shelf, sort: *sort });
+            }
+        }
+    });
 }
 
 fn saved_time(value: Option<&str>) -> Option<i64> {
@@ -469,9 +458,7 @@ fn order_entries(app: &App, shelf: Filter, sort: LibrarySort, entries: &mut [Ent
         }
         LibrarySort::RecentlyPlayed => {
             let ranks = first_ranks(app.recent_contexts.iter().map(String::as_str));
-            let liked_uri = app
-                .user_id()
-                .map(|id| format!("spotify:user:{id}:collection"));
+            let liked_uri = app.user_id().map(crate::link::liked_songs_uri);
             entries.sort_by_cached_key(|entry| {
                 let key = if entry.liked {
                     liked_uri.as_deref()
@@ -554,7 +541,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         0.0
     };
     let fit = super::yielding_panel(
-        ui.ctx(),
+        ui,
         "sidebar",
         super::SIDEBAR_MIN_WIDTH..=600.0,
         app.settings.sidebar_width,
@@ -586,7 +573,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     });
     let width = response.response.rect.width();
     if (width - app.settings.sidebar_width).abs() > 1.0
-        && super::panel_width_chosen(ui.ctx(), "sidebar", &fit)
+        && super::panel_width_chosen(ui, "sidebar", &fit)
     {
         app.settings.sidebar_width = width;
         app.actions.push(Action::SettingsChanged);
@@ -677,7 +664,7 @@ fn paint_expanded_art(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
         rect,
         8.0,
     );
-    let art = ui.interact(rect, egui::Id::new("sidebar-art"), Sense::click());
+    let art = ui.interact(rect, egui::Id::unique("sidebar-art"), Sense::click());
     let chevron_rect = Rect::from_center_size(
         pos2(rect.right() - 16.0, rect.top() + 16.0),
         Vec2::splat(20.0),
@@ -686,7 +673,7 @@ fn paint_expanded_art(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
     if art.hovered() || over_chevron {
         let chevron = ui.interact(
             chevron_rect,
-            egui::Id::new("sidebar-art-collapse"),
+            egui::Id::unique("sidebar-art-collapse"),
             Sense::click(),
         );
         ui.painter().circle_filled(
@@ -713,7 +700,9 @@ fn paint_expanded_art(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
 }
 
 /// Project the playlist shelf without changing its saved order or pins.
-/// Ownership filtering is flat, like text search, so matching playlists in
+/// The Spotify order keeps the folder tree; ownership filtering then hides
+/// playlists the account does not own and folders left empty, with counts
+/// reflecting the visible rows. Text search stays flat so matches in
 /// collapsed folders remain reachable. Liked Songs belongs to the account.
 fn playlist_rows(app: &App, sort: LibrarySort, needle: &str, entries: &mut Vec<Entry>) {
     let liked = liked_entry(app);
@@ -731,7 +720,7 @@ fn playlist_rows(app: &App, sort: LibrarySort, needle: &str, entries: &mut Vec<E
             .any(|row| matches!(row, crate::player::RootlistEntry::FolderStart { .. })),
         _ => false,
     };
-    if folders && needle.is_empty() && !app.settings.library_by_you {
+    if folders && needle.is_empty() {
         folder_rows(app, user_id.unwrap_or(""), entries);
     } else if let Some(playlists) = app.library.playlists.get() {
         for (index, playlist) in playlists.iter().enumerate() {
@@ -755,6 +744,8 @@ fn playlist_rows(app: &App, sort: LibrarySort, needle: &str, entries: &mut Vec<E
 }
 
 /// Playlist rows in account order, including collapsible folders (#95).
+/// With the By You filter only owned playlists are shown; folders left
+/// empty are hidden and their counts reflect the visible rows.
 fn folder_rows(app: &App, user_id: &str, entries: &mut Vec<Entry>) {
     use crate::player::RootlistEntry;
     let Some(playlists) = app.library.playlists.get() else {
@@ -765,54 +756,82 @@ fn folder_rows(app: &App, user_id: &str, entries: &mut Vec<Entry>) {
         .enumerate()
         .map(|(index, playlist)| (playlist.uri.as_str(), (index, playlist)))
         .collect();
+    let by_you = app.settings.library_by_you;
+    let owner = app.user_id().filter(|id| !id.is_empty());
+    let visible = |playlist: &crate::api::models::Playlist| {
+        !by_you || owner.is_some_and(|id| playlist.owned_by(id))
+    };
     let mut depth = 0u8;
     // Rows inside a rolled-up folder stay off the list; the stack knows
     // how deep the rolled-up one sits.
     let mut hidden_from: Option<u8> = None;
+    // Folders emptied by the ownership filter are skipped with their whole
+    // subtree; the depth below remembers where the skipped folder started.
+    let mut skipped_from: Option<u8> = None;
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for row in &app.rootlist {
         match row {
             RootlistEntry::FolderStart { id, name } => {
+                if skipped_from.is_some() || hidden_from.is_some() {
+                    depth += 1;
+                    continue;
+                }
+                let count = if by_you {
+                    folder_visible_playlists(&app.rootlist, &by_uri, &visible, id)
+                } else {
+                    folder_playlists(&app.rootlist, id)
+                };
+                if by_you && count == 0 {
+                    skipped_from = Some(depth);
+                    depth += 1;
+                    continue;
+                }
                 let collapsed = app.collapsed_folders.contains(id);
-                if hidden_from.is_none() {
-                    let count = folder_playlists(&app.rootlist, id);
-                    entries.push(Entry {
-                        image: None,
-                        grid_image: None,
-                        name: if name.is_empty() {
-                            gettext(app.locale, "Folder").into_owned()
-                        } else {
-                            name.clone()
-                        },
-                        subtitle: app.locale.folder_playlist_count(count as u32),
-                        grid_subtitle: app.locale.playlist_count(count as u32),
-                        page: Page::Home,
-                        uri: String::new(),
-                        round: false,
-                        liked: false,
-                        owned: false,
-                        editable: false,
-                        playlist_index: None,
-                        folder: Some((id.clone(), collapsed, count)),
-                        depth,
-                        added_at: None,
-                    });
-                    if collapsed {
-                        hidden_from = Some(depth);
-                    }
+                entries.push(Entry {
+                    image: None,
+                    grid_image: None,
+                    name: if name.is_empty() {
+                        gettext(app.locale, "Folder").into_owned()
+                    } else {
+                        name.clone()
+                    },
+                    subtitle: app.locale.folder_playlist_count(count as u32),
+                    grid_subtitle: app.locale.playlist_count(count as u32),
+                    page: Page::Home,
+                    uri: String::new(),
+                    round: false,
+                    liked: false,
+                    owned: false,
+                    editable: false,
+                    playlist_index: None,
+                    folder: Some((id.clone(), collapsed, count)),
+                    depth,
+                    added_at: None,
+                });
+                if collapsed {
+                    hidden_from = Some(depth);
                 }
                 depth += 1;
             }
             RootlistEntry::FolderEnd => {
                 depth = depth.saturating_sub(1);
+                if skipped_from == Some(depth) {
+                    skipped_from = None;
+                }
                 if hidden_from == Some(depth) {
                     hidden_from = None;
                 }
             }
             RootlistEntry::Playlist(uri) => {
+                if skipped_from.is_some() {
+                    continue;
+                }
                 let Some((index, playlist)) = by_uri.get(uri.as_str()) else {
                     continue;
                 };
+                if !visible(playlist) {
+                    continue;
+                }
                 if !seen.insert(uri.as_str()) {
                     continue;
                 }
@@ -834,6 +853,9 @@ fn folder_rows(app: &App, user_id: &str, entries: &mut Vec<Entry>) {
     // Playlists the rootlist has not met yet, the newly followed, wait at
     // the end rather than vanish.
     for (index, playlist) in playlists.iter().enumerate() {
+        if !visible(playlist) {
+            continue;
+        }
         if !seen.contains(playlist.uri.as_str()) {
             entries.push(playlist_entry(
                 app.locale,
@@ -846,6 +868,48 @@ fn folder_rows(app: &App, user_id: &str, entries: &mut Vec<Entry>) {
             ));
         }
     }
+}
+
+/// How many playlists a folder holds that pass the ownership filter,
+/// nested ones included. Counts occurrences like `folder_playlists`.
+fn folder_visible_playlists(
+    rootlist: &[crate::player::RootlistEntry],
+    by_uri: &std::collections::HashMap<&str, (usize, &crate::api::models::Playlist)>,
+    visible: &impl Fn(&crate::api::models::Playlist) -> bool,
+    id: &str,
+) -> usize {
+    use crate::player::RootlistEntry;
+    let mut counting = false;
+    let mut depth = 0usize;
+    let mut count = 0;
+    for row in rootlist {
+        match row {
+            RootlistEntry::FolderStart { id: this, .. } => {
+                if counting {
+                    depth += 1;
+                } else if this == id {
+                    counting = true;
+                    depth = 1;
+                }
+            }
+            RootlistEntry::FolderEnd if counting => {
+                depth -= 1;
+                if depth == 0 {
+                    return count;
+                }
+            }
+            RootlistEntry::Playlist(uri)
+                if counting
+                    && by_uri
+                        .get(uri.as_str())
+                        .is_some_and(|(_, playlist)| visible(playlist)) =>
+            {
+                count += 1;
+            }
+            _ => {}
+        }
+    }
+    count
 }
 
 /// How many playlists a folder holds, nested ones included.
@@ -948,7 +1012,7 @@ fn nav_row(
         );
     }
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, label)
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, label)
     });
     theme::focus_ring(ui, &response);
     response
@@ -991,11 +1055,11 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
     );
     ui.add_space(10.0);
 
-    let filter_id = egui::Id::new("sidebar-filter");
+    let filter_id = egui::Id::unique("sidebar-filter");
     let mut filter = ui
         .data(|data| data.get_temp::<Filter>(filter_id))
         .unwrap_or_default();
-    let show_search_id = egui::Id::new("sidebar-show-search");
+    let show_search_id = egui::Id::unique("sidebar-show-search");
     let mut show_search = ui
         .data(|data| data.get_temp::<bool>(show_search_id))
         .unwrap_or(false);
@@ -1112,12 +1176,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
             let by_you = app.settings.library_by_you;
             let response = theme::soft_button(ui, &palette, None, &label, by_you);
             response.widget_info(|| {
-                egui::WidgetInfo::selected(
-                    egui::WidgetType::Button,
-                    ui.is_enabled(),
-                    by_you,
-                    &*label,
-                )
+                egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), by_you, &*label)
             });
             if response.clicked() {
                 app.actions.push(Action::SetLibraryByYou(!by_you));
@@ -1134,7 +1193,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
             ui,
             &palette,
             app.locale,
-            egui::Id::new("sidebar-search"),
+            egui::Id::unique("sidebar-search"),
             &mut app.library.filter,
             &gettext(locale, "Search in Your Library"),
             ui.available_width() - 4.0,
@@ -1311,9 +1370,8 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
 
     crate::autoscroll::show(
         ui,
-        egui::ScrollArea::vertical()
-            .id_salt("sidebar-list")
-            .auto_shrink([false, false]),
+        "sidebar-list",
+        egui::ScrollArea::vertical().auto_shrink([false, false]),
         egui::Vec2b::new(false, true),
         |ui| {
             if egui::DragAndDrop::has_payload_of_type::<DragTrack>(ui.ctx())
@@ -1401,7 +1459,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                 let playing = context_playing && current;
                 let pinned = pins.iter().any(|key| key == entry.ordering_key());
                 let (_, rect) = ui.allocate_space(vec2(ui.available_width(), row_height));
-                let id = ui.id().with((
+                let id = ui.scope_id().with((
                     "library-row",
                     &entry.uri,
                     entry.liked,
@@ -1410,7 +1468,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                 let response = ui.interact(rect, id, Sense::click_and_drag());
                 response.widget_info(|| {
                     egui::WidgetInfo::selected(
-                        egui::WidgetType::Button,
+                        egui::Role::Button,
                         ui.is_enabled(),
                         active,
                         if let Some((_, collapsed, _)) = &entry.folder {
@@ -1422,7 +1480,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                 });
                 // Animate rows around the current track or entry drop target.
                 let shift = ui.ctx().animate_value_with_time(
-                    ui.id().with(("drop-shift", index)),
+                    ui.scope_id().with(("drop-shift", index)),
                     if let Some(slot) = reorder_slot {
                         if index < slot { -4.0 } else { 4.0 }
                     } else {
@@ -1763,162 +1821,175 @@ fn library_grid(
                     entry.liked,
                     entry.folder.as_ref().map(|(id, _, _)| id.as_str()),
                 );
-                ui.scope_builder(egui::UiBuilder::new().id(grid_id.with(entry_id)), |ui| {
-                    let active = entry.folder.is_none() && entry.page == current_page;
-                    let playing_here = entry_is_playing_context(entry, playing_context.as_deref());
-                    let playing = context_playing && playing_here;
-                    let pinned = pins.iter().any(|key| key == entry.ordering_key());
-                    let droppable = entry.liked || entry.editable;
-                    let (rect, response) = ui.allocate_exact_size(
-                        vec2(layout.card_width, layout.card_height),
-                        Sense::click_and_drag(),
-                    );
-                    response.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::WidgetType::Button,
-                            ui.is_enabled(),
-                            active,
-                            if let Some((_, collapsed, _)) = &entry.folder {
-                                app.locale.folder_state_label(&entry.name, *collapsed)
-                            } else {
-                                entry.name.clone()
-                            },
-                        )
-                    });
-                    let cover_rect = Rect::from_min_size(
-                        rect.min + Vec2::splat(LIBRARY_ITEM_PADDING),
-                        Vec2::splat(layout.card_width - LIBRARY_ITEM_PADDING * 2.0),
-                    );
-                    let mut cover_took_click = false;
-                    if ui.is_rect_visible(rect) {
-                        if active {
-                            ui.painter()
-                                .rect_filled(rect, CornerRadius::same(6), palette.surface);
-                        } else if response.hovered() {
-                            ui.painter().rect_filled(
-                                rect,
-                                CornerRadius::same(6),
-                                palette.surface_hover.gamma_multiply(0.6),
-                            );
-                        }
-                        if entry.liked {
-                            liked_cover(ui, cover_rect, 6.0);
-                        } else if entry.folder.is_some() {
-                            ui.painter().rect_filled(
-                                cover_rect,
-                                CornerRadius::same(6),
-                                palette.surface,
-                            );
-                            Icon::Library
-                                .image(palette.secondary, layout.card_width * 0.3)
-                                .paint_at(
-                                    ui,
-                                    Rect::from_center_size(
-                                        cover_rect.center(),
-                                        Vec2::splat(layout.card_width * 0.3),
-                                    ),
-                                );
-                        } else {
-                            super::widgets::paint_cover(
-                                ui,
-                                &palette,
-                                entry.grid_image.as_deref().or(entry.image.as_deref()),
-                                cover_rect,
-                                if entry.round {
-                                    layout.card_width / 2.0
+                ui.scope_builder(
+                    egui::UiBuilder::new().scope_id(grid_id.with(entry_id)),
+                    |ui| {
+                        let active = entry.folder.is_none() && entry.page == current_page;
+                        let playing_here =
+                            entry_is_playing_context(entry, playing_context.as_deref());
+                        let playing = context_playing && playing_here;
+                        let pinned = pins.iter().any(|key| key == entry.ordering_key());
+                        let droppable = entry.liked || entry.editable;
+                        let (rect, response) = ui.allocate_exact_size(
+                            vec2(layout.card_width, layout.card_height),
+                            Sense::click_and_drag(),
+                        );
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::Button,
+                                ui.is_enabled(),
+                                active,
+                                if let Some((_, collapsed, _)) = &entry.folder {
+                                    app.locale.folder_state_label(&entry.name, *collapsed)
                                 } else {
-                                    6.0
+                                    entry.name.clone()
                                 },
-                                if entry.round { Icon::User } else { Icon::Music },
-                                Some(app.backend.art()),
-                            );
-                        }
-
-                        cover_took_click =
-                            grid_play_button(app, ui, entry, cover_rect, &response, playing_here);
-
-                        let text_left = rect.left() + LIBRARY_ITEM_PADDING;
-                        let text_width = (rect.width() - LIBRARY_ITEM_PADDING * 2.0).max(0.0);
-                        paint_grid_text(
-                            ui,
-                            Rect::from_min_size(
-                                pos2(text_left, cover_rect.bottom() + 4.0),
-                                vec2(text_width, 18.0),
-                            ),
-                            &entry.name,
-                            theme::medium(13.5),
-                            if playing {
-                                palette.accent
+                            )
+                        });
+                        let cover_rect = Rect::from_min_size(
+                            rect.min + Vec2::splat(LIBRARY_ITEM_PADDING),
+                            Vec2::splat(layout.card_width - LIBRARY_ITEM_PADDING * 2.0),
+                        );
+                        let mut cover_took_click = false;
+                        if ui.is_rect_visible(rect) {
+                            if active {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(6),
+                                    palette.surface,
+                                );
+                            } else if response.hovered() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(6),
+                                    palette.surface_hover.gamma_multiply(0.6),
+                                );
+                            }
+                            if entry.liked {
+                                liked_cover(ui, cover_rect, 6.0);
+                            } else if entry.folder.is_some() {
+                                ui.painter().rect_filled(
+                                    cover_rect,
+                                    CornerRadius::same(6),
+                                    palette.surface,
+                                );
+                                Icon::Library
+                                    .image(palette.secondary, layout.card_width * 0.3)
+                                    .paint_at(
+                                        ui,
+                                        Rect::from_center_size(
+                                            cover_rect.center(),
+                                            Vec2::splat(layout.card_width * 0.3),
+                                        ),
+                                    );
                             } else {
-                                palette.text
-                            },
-                        );
-                        paint_grid_text(
-                            ui,
-                            Rect::from_min_size(
-                                pos2(text_left, cover_rect.bottom() + 23.0),
-                                vec2(text_width, 17.0),
-                            ),
-                            &entry.grid_subtitle,
-                            theme::regular(12.0),
-                            palette.secondary,
-                        );
+                                super::widgets::paint_cover(
+                                    ui,
+                                    &palette,
+                                    entry.grid_image.as_deref().or(entry.image.as_deref()),
+                                    cover_rect,
+                                    if entry.round {
+                                        layout.card_width / 2.0
+                                    } else {
+                                        6.0
+                                    },
+                                    if entry.round { Icon::User } else { Icon::Music },
+                                    Some(app.backend.art()),
+                                );
+                            }
 
-                        if pinned {
-                            let pin_rect = grid_pin_rect(cover_rect);
-                            ui.painter().circle_filled(
-                                pin_rect.center(),
-                                pin_rect.width() / 2.0,
-                                egui::Color32::from_black_alpha(170),
-                            );
-                            Icon::Pin.image(egui::Color32::WHITE, 12.0).paint_at(
+                            cover_took_click = grid_play_button(
+                                app,
                                 ui,
-                                Rect::from_center_size(pin_rect.center(), Vec2::splat(12.0)),
-                            );
-                        }
-                        if dragging_song && !droppable {
-                            ui.painter().rect_filled(
-                                rect,
-                                CornerRadius::same(6),
-                                palette.panel.gamma_multiply(0.5),
-                            );
-                        } else if dragging_song
-                            && droppable
-                            && pointer.is_some_and(|pos| rect.contains(pos))
-                        {
-                            ui.painter().rect_stroke(
+                                entry,
                                 cover_rect,
-                                CornerRadius::same(6),
-                                egui::Stroke::new(2.0, palette.accent),
-                                egui::StrokeKind::Inside,
+                                &response,
+                                playing_here,
                             );
-                        }
-                        if reorder_slot == Some(index) {
-                            ui.painter().vline(
-                                rect.left(),
-                                rect.y_range(),
-                                egui::Stroke::new(2.0, palette.accent),
-                            );
-                        }
-                        if index + 1 == entries.len() && reorder_slot == Some(entries.len()) {
-                            ui.painter().vline(
-                                rect.right(),
-                                rect.y_range(),
-                                egui::Stroke::new(2.0, palette.accent),
-                            );
-                        }
-                    }
 
-                    finish_entry_interaction(
-                        app,
-                        ui,
-                        &response,
-                        entry,
-                        cover_took_click,
-                        custom_order,
-                        pointer.is_some(),
-                    );
-                });
+                            let text_left = rect.left() + LIBRARY_ITEM_PADDING;
+                            let text_width = (rect.width() - LIBRARY_ITEM_PADDING * 2.0).max(0.0);
+                            paint_grid_text(
+                                ui,
+                                Rect::from_min_size(
+                                    pos2(text_left, cover_rect.bottom() + 4.0),
+                                    vec2(text_width, 18.0),
+                                ),
+                                &entry.name,
+                                theme::medium(13.5),
+                                if playing {
+                                    palette.accent
+                                } else {
+                                    palette.text
+                                },
+                            );
+                            paint_grid_text(
+                                ui,
+                                Rect::from_min_size(
+                                    pos2(text_left, cover_rect.bottom() + 23.0),
+                                    vec2(text_width, 17.0),
+                                ),
+                                &entry.grid_subtitle,
+                                theme::regular(12.0),
+                                palette.secondary,
+                            );
+
+                            if pinned {
+                                let pin_rect = grid_pin_rect(cover_rect);
+                                ui.painter().circle_filled(
+                                    pin_rect.center(),
+                                    pin_rect.width() / 2.0,
+                                    egui::Color32::from_black_alpha(170),
+                                );
+                                Icon::Pin.image(egui::Color32::WHITE, 12.0).paint_at(
+                                    ui,
+                                    Rect::from_center_size(pin_rect.center(), Vec2::splat(12.0)),
+                                );
+                            }
+                            if dragging_song && !droppable {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(6),
+                                    palette.panel.gamma_multiply(0.5),
+                                );
+                            } else if dragging_song
+                                && droppable
+                                && pointer.is_some_and(|pos| rect.contains(pos))
+                            {
+                                ui.painter().rect_stroke(
+                                    cover_rect,
+                                    CornerRadius::same(6),
+                                    egui::Stroke::new(2.0, palette.accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            if reorder_slot == Some(index) {
+                                ui.painter().vline(
+                                    rect.left(),
+                                    rect.y_range(),
+                                    egui::Stroke::new(2.0, palette.accent),
+                                );
+                            }
+                            if index + 1 == entries.len() && reorder_slot == Some(entries.len()) {
+                                ui.painter().vline(
+                                    rect.right(),
+                                    rect.y_range(),
+                                    egui::Stroke::new(2.0, palette.accent),
+                                );
+                            }
+                        }
+
+                        finish_entry_interaction(
+                            app,
+                            ui,
+                            &response,
+                            entry,
+                            cover_took_click,
+                            custom_order,
+                            pointer.is_some(),
+                        );
+                    },
+                );
             }
         });
     });
@@ -1948,58 +2019,54 @@ fn entry_menu(app: &mut App, response: &egui::Response, entry: &Entry, custom_or
                     .and_then(|list| list.get(index))
                     .cloned()
             });
-        egui::Popup::context_menu(response)
-            .frame(super::widgets::menu_frame(&app.palette))
-            .show(|ui| {
-                super::widgets::context_menu_items(
-                    ui,
-                    app,
-                    &entry.uri,
-                    &entry.name,
-                    owned_playlist.as_ref(),
-                );
-                pin_menu(app, ui, entry.ordering_key());
-                if custom_order
-                    && super::widgets::menu_item(
-                        ui,
-                        &app.palette,
-                        Some(Icon::Clock),
-                        &gettext(app.locale, "Sort by recently played"),
-                    )
-                {
-                    app.actions.push(Action::SetLibrarySort {
-                        shelf: Filter::Playlists,
-                        sort: LibrarySort::RecentlyPlayed,
-                    });
-                }
-            });
-    } else if entry.liked {
-        egui::Popup::context_menu(response)
-            .frame(super::widgets::menu_frame(&app.palette))
-            .show(|ui| {
-                // The same width as every other menu; without it the menu
-                // stretches as wide as the window.
-                ui.set_min_width(200.0);
-                ui.set_max_width(300.0);
-                if super::widgets::menu_item(
+        fastframe_ui::Menu::new().show_context(response, |ui| {
+            super::widgets::context_menu_items(
+                ui,
+                app,
+                &entry.uri,
+                &entry.name,
+                owned_playlist.as_ref(),
+            );
+            pin_menu(app, ui, entry.ordering_key());
+            if custom_order
+                && super::widgets::menu_item(
                     ui,
                     &app.palette,
-                    Some(Icon::Play),
-                    &gettext(app.locale, "Play"),
-                ) && let Some(user) = &app.user
-                {
-                    app.actions.push(Action::PlayContext {
-                        uri: format!("spotify:user:{}:collection", user.id),
-                        offset_uri: None,
-                        offset_index: None,
-                    });
-                }
-                pin_menu(app, ui, entry.ordering_key());
-            });
+                    Some(Icon::Clock),
+                    &gettext(app.locale, "Sort by recently played"),
+                )
+            {
+                app.actions.push(Action::SetLibrarySort {
+                    shelf: Filter::Playlists,
+                    sort: LibrarySort::RecentlyPlayed,
+                });
+            }
+        });
+    } else if entry.liked {
+        fastframe_ui::Menu::new().show_context(response, |ui| {
+            // The same width as every other menu; without it the menu
+            // stretches as wide as the window.
+            ui.ui().set_min_width(200.0);
+            ui.ui().set_max_width(300.0);
+            if super::widgets::menu_item(
+                ui,
+                &app.palette,
+                Some(Icon::Play),
+                &gettext(app.locale, "Play"),
+            ) && let Some(user) = &app.user
+            {
+                app.actions.push(Action::PlayContext {
+                    uri: crate::link::liked_songs_uri(&user.id),
+                    offset_uri: None,
+                    offset_index: None,
+                });
+            }
+            pin_menu(app, ui, entry.ordering_key());
+        });
     }
 }
 
-fn pin_menu(app: &mut App, ui: &mut egui::Ui, key: &str) {
+fn pin_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, key: &str) {
     let mut pins = app.settings.library_pins();
     let pinned = pins.iter().any(|held| held == key);
     let label = if pinned {
@@ -2134,7 +2201,7 @@ fn drop_row(app: &mut App, entries: &[Entry], pinned_rows: usize, slot: usize, k
 
 /// The purple-to-blue Liked Songs tile.
 pub fn liked_cover(ui: &egui::Ui, rect: Rect, radius: f32) {
-    let texture_id = egui::Id::new("liked-cover-gradient");
+    let texture_id = egui::Id::unique("liked-cover-gradient");
     let texture = ui
         .data(|data| data.get_temp::<egui::TextureHandle>(texture_id))
         .unwrap_or_else(|| {
@@ -2372,10 +2439,11 @@ mod ordering_tests {
         app.backend.shutdown();
     }
 
-    /// Ensure the flat owned view reveals matching rows inside collapsed folders
-    /// and disabling it restores the tree without changing folder expansion state.
+    /// Ensure the owned view keeps collapsed folders collapsed, hides folders
+    /// left empty, and disabling it restores the tree without changing
+    /// folder expansion state.
     #[test]
-    fn by_you_reveals_owned_playlists_in_collapsed_folders_and_restores_the_tree() {
+    fn by_you_keeps_collapsed_folders_and_hides_emptied_ones() {
         use crate::player::RootlistEntry;
         let mut app = ownership_app("by-you-folders");
         app.rootlist = vec![
@@ -2384,6 +2452,12 @@ mod ordering_tests {
                 name: "Folder".into(),
             },
             RootlistEntry::Playlist(uri("c")),
+            RootlistEntry::FolderEnd,
+            RootlistEntry::FolderStart {
+                id: "empty".into(),
+                name: "Empty".into(),
+            },
+            RootlistEntry::Playlist(uri("b")),
             RootlistEntry::FolderEnd,
         ];
         app.collapsed_folders = vec!["folder".into()];
@@ -2402,26 +2476,61 @@ mod ordering_tests {
         );
         app.settings.library_by_you = true;
         let entries = projected(&app, "");
+        let folder = entries
+            .iter()
+            .find(|entry| {
+                entry
+                    .folder
+                    .as_ref()
+                    .is_some_and(|folder| folder.0 == "folder")
+            })
+            .expect("owned folder stays");
+        assert_eq!(folder.folder.as_ref().unwrap().2, 1);
+        assert_eq!(folder.depth, 0);
+        assert!(!entries.iter().any(|entry| {
+            entry
+                .folder
+                .as_ref()
+                .is_some_and(|folder| folder.0 == "empty")
+        }));
+        // The collapsed folder keeps hiding its owned playlist; the other
+        // owned playlist waits at the top level.
         assert!(
-            entries
-                .iter()
-                .all(|entry| entry.folder.is_none() && entry.depth == 0)
+            !entries.iter().any(|entry| entry.uri == uri("c")),
+            "collapsed folders stay collapsed"
         );
-        assert!(entries.iter().any(|entry| entry.uri == uri("c")));
+        let top = entries
+            .iter()
+            .find(|entry| entry.uri == uri("a"))
+            .expect("owned top-level playlist stays");
+        assert_eq!(top.depth, 0);
+        assert!(entries.iter().any(|entry| entry.liked));
+        // Expanding reveals the owned playlist inside its folder.
+        app.collapsed_folders.clear();
+        let expanded = projected(&app, "");
+        let inside = expanded
+            .iter()
+            .find(|entry| entry.uri == uri("c"))
+            .expect("owned playlist in its folder");
+        assert_eq!(inside.depth, 1);
+        app.collapsed_folders = vec!["folder".into()];
         app.settings.library_by_you = false;
-        assert!(
-            projected(&app, "")
-                .iter()
-                .any(|entry| entry.folder.is_some())
-        );
+        let restored = projected(&app, "");
+        assert!(restored.iter().any(|entry| {
+            entry
+                .folder
+                .as_ref()
+                .is_some_and(|folder| folder.0 == "empty")
+        }));
         assert_eq!(app.collapsed_folders, ["folder"]);
         app.backend.shutdown();
     }
 
-    /// Verify indexed Spotify ordering uses the first duplicate rootlist entry,
-    /// keeps unlisted playlists visible, and applies pins without rewriting data.
+    /// Verify the owned Spotify order keeps folders, uses the first duplicate
+    /// rootlist entry, keeps unlisted playlists visible, and applies pins
+    /// without rewriting data.
     #[test]
-    fn flat_by_you_spotify_order_keeps_first_occurrences_missing_rows_and_pins() {
+    fn by_you_spotify_order_keeps_folders_first_occurrences_missing_rows_and_pins() {
         use crate::player::RootlistEntry;
         let mut app = ownership_app("by-you-rootlist-index");
         let owner = app.user_id().unwrap().to_string();
@@ -2443,9 +2552,25 @@ mod ordering_tests {
             RootlistEntry::Playlist(uri("c")),
         ];
         let rootlist = app.rootlist.clone();
-        assert_eq!(ids(&projected(&app, "")), ["c", "a", "d", ""]);
+        let entries = projected(&app, "");
+        let folder = entries
+            .iter()
+            .find(|entry| entry.folder.is_some())
+            .expect("folder stays with the filter on");
+        assert_eq!(folder.folder.as_ref().unwrap().2, 1);
+        assert_eq!(folder.depth, 0);
+        assert_eq!(
+            entries
+                .iter()
+                .find(|entry| entry.uri == uri("c"))
+                .expect("owned playlist stays in its folder")
+                .depth,
+            1
+        );
+        assert!(!entries.iter().any(|entry| entry.uri == uri("b")));
+        assert_eq!(ids(&entries), ["", "c", "a", "d", ""]);
         app.settings.pinned_contexts = vec![uri("a")];
-        assert_eq!(ids(&projected(&app, "")), ["a", "c", "d", ""]);
+        assert_eq!(ids(&projected(&app, "")), ["a", "", "c", "d", ""]);
         assert_eq!(app.rootlist, rootlist);
         assert_eq!(
             app.library

@@ -137,7 +137,7 @@ jobs:
           dotnet tool install wix --version 5.0.2 --tool-path "$env:RUNNER_TEMP\wix"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:PATH = "$env:RUNNER_TEMP\wix;$env:PATH"
-          gem install native-packages --version 0.9.0 --no-document
+          gem install native-packages --version 0.16.1 --no-document
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $version = $env:TAG.TrimStart("v")
           $payload = "dist\msi-input-$env:TARGET"
