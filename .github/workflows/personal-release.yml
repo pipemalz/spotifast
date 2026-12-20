@@ -137,7 +137,11 @@ jobs:
           dotnet tool install wix --version 5.0.2 --tool-path "$env:RUNNER_TEMP\wix"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:PATH = "$env:RUNNER_TEMP\wix;$env:PATH"
-          gem install native-packages --version 0.16.1 --no-document
+          # Use the native-packages version upstream's release workflow
+          # pins, so the packaging configuration and the gem always match.
+          $np = (Select-String -Path .github\workflows\release.yml -Pattern 'gem install native-packages --version ([0-9.]+)' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if (-not $np) { throw "No native-packages version in release.yml" }
+          gem install native-packages --version $np --no-document
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $version = $env:TAG.TrimStart("v")
           $payload = "dist\msi-input-$env:TARGET"
